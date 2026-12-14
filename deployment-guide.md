@@ -1,0 +1,31 @@
+# Deployment guide
+
+## Services
+
+- Bot: Render Web Service, Docker runtime
+- Database: Neon PostgreSQL
+- Title similarity check: Google Gemini API
+- Source: private GitHub repository
+
+## Environment variables
+
+Configure these in Render's Environment tab:
+
+| Variable | Value |
+|---|---|
+| `BOT_TOKEN` | Token created with Telegram @BotFather |
+| `DATABASE_URL` | Neon PostgreSQL connection string, including SSL mode |
+| `GEMINI_API_KEY` | Key from Google AI Studio |
+| `GEMINI_MODEL` | Optional; defaults to `gemini-2.5-flash` |
+
+Keep the keys out of the repository. Section A roster data is bundled in `section_a_groups.json`. Section B remains unavailable until a roster is added to the app.
+
+## Render setup
+
+1. Push this folder to a private GitHub repository.
+2. In Render, create a Web Service connected to that repository.
+3. Select Docker as the runtime and use the repository root as the service root directory.
+4. Add the environment variables above and deploy.
+5. Check logs for startup errors, then message the bot with `/start`.
+
+The app uses Render's `RENDER_EXTERNAL_URL` to start Telegram webhook mode; local runs use polling. PostgreSQL is the source of truth. Gemini checks are serialized with title writes so concurrent submissions are checked against the latest accepted titles. If Gemini or the database is unavailable, the bot keeps the title unchanged and asks the user to retry.

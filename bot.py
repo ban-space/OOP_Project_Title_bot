@@ -1,0 +1,285 @@
+"""Telegram bot for unique OOP project titles across class sections."""
+
+import asyncio
+import json
+import logging
+import os
+import re
+from pathlib import Path
+
+import psycopg2
+from psycopg2.extras import Json
+from google import genai
+from google.genai import types
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger(__name__)
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+ROSTER_PATH = Path(__file__).with_name("section_a_groups.json")
+SECTION_A = json.loads(ROSTER_PATH.read_text(encoding="utf-8"))["groups"]
+SECTIONS = {"A": SECTION_A}
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [[KeyboardButton("📚 All Groups"), KeyboardButton("📊 Status")], [KeyboardButton("📝 Send Title")]],
+    resize_keyboard=True,
+)
+
+
+def db_connect():
+    url = DATABASE_URL
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return psycopg2.connect(url)
+
+
+def init_db():
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS project_groups (
+                section TEXT NOT NULL,
+                group_number INTEGER NOT NULL,
+                member_ids JSONB NOT NULL,
+                title TEXT,
+                title_key TEXT UNIQUE,
+                owner_telegram_id BIGINT,
+                PRIMARY KEY (section, group_number)
+            )
+        """)
+        for section, groups in SECTIONS.items():
+            for number, members in groups.items():
+                cur.execute("""
+                    INSERT INTO project_groups (section, group_number, member_ids)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (section, group_number) DO UPDATE SET member_ids = EXCLUDED.member_ids
+                """, (section, int(number), Json(members)))
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title).strip()
+
+
+def title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+
+
+def gemini_duplicate(candidate: str, existing: list[dict]) -> dict:
+    if not existing:
+        return {"duplicate": False, "matches": []}
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = {
+        "task": "Decide whether a proposed OOP project title represents the same or substantially the same project as any accepted title. Compare meaning, not just wording. Different implementation language, audience, or minor feature changes do not make the core project different. Return duplicate=true only when there is a clear same-project match. If uncertain, treat as not duplicate.",
+        "candidate_title": candidate,
+        "accepted_titles": existing,
+        "response_format": {"duplicate": "boolean", "matches": [{"section": "A or B", "group_number": "integer", "title": "exact existing title", "reason": "short explanation"}]},
+    }
+    result = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=json.dumps(prompt, ensure_ascii=False),
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0),
+    )
+    data = json.loads(result.text or "{}")
+    existing_by_key = {(str(x["section"]), int(x["group_number"])): x for x in existing}
+    matches = []
+    for match in data.get("matches", []):
+        try:
+            key = (str(match.get("section")), int(match.get("group_number", -1)))
+        except (TypeError, ValueError):
+            continue
+        if key in existing_by_key:
+            # Display the database's accepted title, never model-generated text.
+            matches.append(existing_by_key[key])
+    return {"duplicate": bool(data.get("duplicate")) and bool(matches), "matches": matches}
+
+
+def get_groups(section=None):
+    with db_connect() as conn, conn.cursor() as cur:
+        if section:
+            cur.execute("SELECT section, group_number, title, owner_telegram_id FROM project_groups WHERE section=%s ORDER BY group_number", (section,))
+        else:
+            cur.execute("SELECT section, group_number, title, owner_telegram_id FROM project_groups ORDER BY section, group_number")
+        return cur.fetchall()
+
+
+def save_title(section: str, number: int, user_id: int, candidate: str, editing=False):
+    """Serialize duplicate checks and writes so simultaneous submissions cannot race."""
+    candidate = normalize_title(candidate)
+    key = title_key(candidate)
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(4815162342)")
+        cur.execute("SELECT title, owner_telegram_id FROM project_groups WHERE section=%s AND group_number=%s FOR UPDATE", (section, number))
+        row = cur.fetchone()
+        if not row:
+            return "missing", []
+        old_title, owner = row
+        if editing:
+            if owner != user_id:
+                return "not_owner", []
+        elif old_title:
+            return "already_claimed", []
+
+        cur.execute("SELECT section, group_number, title FROM project_groups WHERE title IS NOT NULL AND NOT (section=%s AND group_number=%s) ORDER BY section, group_number", (section, number))
+        existing_rows = cur.fetchall()
+        existing = [{"section": s, "group_number": n, "title": t} for s, n, t in existing_rows]
+        duplicate = gemini_duplicate(candidate, existing)
+        if duplicate["duplicate"]:
+            return "duplicate", duplicate["matches"]
+        cur.execute("UPDATE project_groups SET title=%s, title_key=%s, owner_telegram_id=%s WHERE section=%s AND group_number=%s",
+                    (candidate, key, user_id, section, number))
+        return "saved", []
+
+
+def available_groups(section):
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT group_number FROM project_groups WHERE section=%s AND title IS NULL ORDER BY group_number", (section,))
+        return [str(row[0]) for row in cur.fetchall()]
+
+
+def owner_groups(user_id):
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT section, group_number, title FROM project_groups WHERE owner_telegram_id=%s ORDER BY section, group_number", (user_id,))
+        return cur.fetchall()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.effective_message.reply_text(
+        "Welcome! Use Send Title to register your group's OOP project title. Each group can register one title, and titles are checked across sections.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+async def begin_registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Section A", callback_data="section:A"),
+                                      InlineKeyboardButton("Section B", callback_data="section:B")]])
+    await update.effective_message.reply_text("Which section are you in?", reply_markup=keyboard)
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    if data.startswith("section:"):
+        section = data.split(":", 1)[1]
+        if section not in SECTIONS:
+            await query.message.reply_text("Try later, Section B's group list is not available currently.")
+            return
+        groups = await asyncio.to_thread(available_groups, section)
+        if not groups:
+            await query.message.reply_text("Every group in Section A already has a title.")
+            return
+        context.user_data["section"] = section
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"Group {n}", callback_data=f"group:{n}")] for n in groups])
+        await query.message.reply_text("Choose your group:", reply_markup=keyboard)
+    elif data.startswith("group:"):
+        number = data.split(":", 1)[1]
+        section = context.user_data.get("section")
+        if not section:
+            await query.message.reply_text("Start again with Send Title.")
+            return
+        context.user_data["group"] = int(number)
+        context.user_data["state"] = "member_id"
+        await query.message.reply_text(f"Enter the student ID of a member of Section {section}, Group {number}:")
+    elif data.startswith("edit:"):
+        section, number = data.split(":")[1:]
+        context.user_data.update(state="edit_title", section=section, group=int(number))
+        await query.message.reply_text(f"Send the new title for Section {section}, Group {number}. Your current title stays active unless the new one is accepted.")
+
+
+async def all_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = await asyncio.to_thread(get_groups)
+    lines = [f"Section {s} — Group {n}: {title}" for s, n, title, _ in rows if title]
+    await update.effective_message.reply_text("\n".join(lines) if lines else "No groups have submitted titles yet.", reply_markup=MAIN_KEYBOARD)
+
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = await asyncio.to_thread(get_groups)
+    counts = {s: sum(1 for sec, _, title, _ in rows if sec == s and title) for s in ("A", "B")}
+    await update.effective_message.reply_text(
+        f"Titles submitted\nSection A: {counts['A']} / {len(SECTIONS['A'])} groups\nSection B: unavailable (group list not loaded)",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+async def edit_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = await asyncio.to_thread(owner_groups, update.effective_user.id)
+    if not rows:
+        await update.effective_message.reply_text("You don't have a registered title to edit.", reply_markup=MAIN_KEYBOARD)
+        return
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"Section {s} — Group {n}", callback_data=f"edit:{s}:{n}")] for s, n, _ in rows])
+    await update.effective_message.reply_text("Choose the title to edit:", reply_markup=keyboard)
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.effective_message.text or "").strip()
+    if text == "📝 Send Title":
+        await begin_registration(update, context)
+        return
+    if text == "📚 All Groups":
+        await all_groups(update, context)
+        return
+    if text == "📊 Status":
+        await status(update, context)
+        return
+    state = context.user_data.get("state")
+    if state == "member_id":
+        section, number = context.user_data["section"], context.user_data["group"]
+        members = SECTIONS[section][str(number)]
+        if text.upper().replace(" ", "") not in members:
+            await update.effective_message.reply_text("That ID is not listed in this group. Check it and try again.")
+            return
+        context.user_data["state"] = "title"
+        await update.effective_message.reply_text("Enter your proposed OOP project title:")
+        return
+    if state in ("title", "edit_title"):
+        if not 4 <= len(text) <= 180:
+            await update.effective_message.reply_text("Please send a title between 4 and 180 characters.")
+            return
+        editing = state == "edit_title"
+        section, number = context.user_data["section"], context.user_data["group"]
+        try:
+            result, matches = await asyncio.to_thread(save_title, section, number, update.effective_user.id, text, editing)
+        except Exception:
+            log.exception("Title verification or database operation failed")
+            await update.effective_message.reply_text("I couldn't verify this title right now. Your title was not changed; please try again later.")
+            return
+        if result == "duplicate":
+            detail = "\n".join(f"• Section {m['section']} Group {m['group_number']}: {m.get('title', '')}" for m in matches)
+            await update.effective_message.reply_text(f"That title is too similar to an existing project:\n{detail}\n\nPlease try a different title.")
+            context.user_data["state"] = "edit_title" if editing else "title"
+        elif result == "saved":
+            context.user_data.clear()
+            await update.effective_message.reply_text(f"✅ Title saved for Section {section}, Group {number}: {normalize_title(text)}", reply_markup=MAIN_KEYBOARD)
+            await update.effective_message.reply_text("You can edit this title anytime:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Edit Title", callback_data=f"edit:{section}:{number}")]]))
+        elif result == "already_claimed":
+            await update.effective_message.reply_text("This group already has a title. Only its original submitter can edit it.", reply_markup=MAIN_KEYBOARD)
+        elif result == "not_owner":
+            await update.effective_message.reply_text("Only the Telegram account that submitted this title can edit it.", reply_markup=MAIN_KEYBOARD)
+        else:
+            await update.effective_message.reply_text("I couldn't find that group. Start again with Send Title.", reply_markup=MAIN_KEYBOARD)
+        return
+    await update.effective_message.reply_text("Choose an option below.", reply_markup=MAIN_KEYBOARD)
+
+
+def main():
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("edit", edit_title))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    render_url = os.environ.get("RENDER_EXTERNAL_URL")
+    if render_url:
+        app.run_webhook(listen="0.0.0.0", port=int(os.environ.get("PORT", "10000")), url_path="webhook",
+                        webhook_url=f"{render_url}/webhook", drop_pending_updates=True)
+    else:
+        app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
