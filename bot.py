@@ -150,6 +150,19 @@ def owner_groups(user_id):
         return cur.fetchall()
 
 
+def clear_title(section: str, number: int, user_id: int):
+    """Release a group's accepted title, only for its submitting Telegram user."""
+    with db_connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(4815162342)")
+        cur.execute("SELECT owner_telegram_id FROM project_groups WHERE section=%s AND group_number=%s FOR UPDATE", (section, number))
+        row = cur.fetchone()
+        if not row or row[0] != user_id:
+            return False
+        cur.execute("UPDATE project_groups SET title=NULL, title_key=NULL, owner_telegram_id=NULL WHERE section=%s AND group_number=%s",
+                    (section, number))
+        return cur.rowcount == 1
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.effective_message.reply_text(
@@ -192,8 +205,38 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(f"Enter the student ID of a member of Section {section}, Group {number}:")
     elif data.startswith("edit:"):
         section, number = data.split(":")[1:]
-        context.user_data.update(state="edit_title", section=section, group=int(number))
-        await query.message.reply_text(f"Send the new title for Section {section}, Group {number}. Your current title stays active unless the new one is accepted.")
+        context.user_data.update(section=section, group=int(number))
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✏️ Change Title", callback_data=f"title_action:change:{section}:{number}"),
+            InlineKeyboardButton("🗑 Delete Title", callback_data=f"title_action:delete:{section}:{number}"),
+        ]])
+        await query.message.reply_text(f"What would you like to do with Section {section}, Group {number}'s title?", reply_markup=keyboard)
+    elif data.startswith("title_action:"):
+        _, action, section, number = data.split(":")
+        number = int(number)
+        context.user_data.update(section=section, group=number)
+        if action == "change":
+            context.user_data["state"] = "edit_title"
+            await query.message.reply_text(f"Send the new title for Section {section}, Group {number}. Your current title stays active unless the new one is accepted.")
+        elif action == "delete":
+            context.user_data["state"] = "confirm_delete"
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("Yes, delete title", callback_data=f"delete_confirm:{section}:{number}"),
+                InlineKeyboardButton("Cancel", callback_data="delete_cancel"),
+            ]])
+            await query.message.reply_text(f"Delete the title for Section {section}, Group {number}? The title will be cleared and become available to other groups.", reply_markup=keyboard)
+    elif data.startswith("delete_confirm:"):
+        _, section, number = data.split(":")
+        number = int(number)
+        deleted = await asyncio.to_thread(clear_title, section, number, query.from_user.id)
+        context.user_data.clear()
+        if deleted:
+            await query.message.reply_text(f"🗑 Title deleted for Section {section}, Group {number}. The group is available for a new title.", reply_markup=MAIN_KEYBOARD)
+        else:
+            await query.message.reply_text("I couldn't delete that title. Only the account that submitted it can do so.", reply_markup=MAIN_KEYBOARD)
+    elif data == "delete_cancel":
+        context.user_data.clear()
+        await query.message.reply_text("Deletion cancelled. Your title is unchanged.", reply_markup=MAIN_KEYBOARD)
 
 
 async def all_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -205,8 +248,12 @@ async def all_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = await asyncio.to_thread(get_groups)
     counts = {s: sum(1 for sec, _, title, _ in rows if sec == s and title) for s in ("A", "B")}
+    total_a = len(SECTIONS["A"])
+    progress = counts["A"] / total_a if total_a else 0
+    filled = round(20 * progress)
+    bar = "█" * filled + "░" * (20 - filled)
     await update.effective_message.reply_text(
-        f"Titles submitted\nSection A: {counts['A']} / {len(SECTIONS['A'])} groups\nSection B: unavailable (group list not loaded)",
+        f"📊 Project Title Status\n\nSection A: {counts['A']} / {total_a} groups\n[{bar}] {progress:.0%}\n\nSection B: unavailable (group list not loaded)",
         reply_markup=MAIN_KEYBOARD,
     )
 
