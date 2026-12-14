@@ -10,7 +10,6 @@ from pathlib import Path
 import psycopg2
 from psycopg2.extras import Json
 from google import genai
-from google.genai import types
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -20,7 +19,9 @@ log = logging.getLogger(__name__)
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = "gemini-decision-1"
+GEMINI_DUPLICATE_THRESHOLD = float(os.environ.get("GEMINI_DUPLICATE_THRESHOLD", "0.75"))
+GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 ROSTER_PATH = Path(__file__).with_name("section_a_groups.json")
 SECTION_A = json.loads(ROSTER_PATH.read_text(encoding="utf-8"))["groups"]
 SECTIONS = {"A": SECTION_A}
@@ -70,30 +71,34 @@ def title_key(title: str) -> str:
 def gemini_duplicate(candidate: str, existing: list[dict]) -> dict:
     if not existing:
         return {"duplicate": False, "matches": []}
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = {
-        "task": "Decide whether a proposed OOP project title represents the same or substantially the same project as any accepted title. Compare meaning, not just wording. Different implementation language, audience, or minor feature changes do not make the core project different. Return duplicate=true only when there is a clear same-project match. If uncertain, treat as not duplicate.",
-        "candidate_title": candidate,
-        "accepted_titles": existing,
-        "response_format": {"duplicate": "boolean", "matches": [{"section": "A or B", "group_number": "integer", "title": "exact existing title", "reason": "short explanation"}]},
+    questions = {
+        f"title_{i}": {
+            "type": "noul",
+            "instructions": (
+                f"Does the proposed project title describe substantially the same core software project as accepted title {i + 1}? "
+                "Compare project purpose and core functionality, not merely shared generic words. Treat different names, wording, or minor feature changes as duplicates if the central project is the same. "
+                "Treat projects as different when their main purpose or core functionality differs."
+            ),
+            "criteria": {
+                "true_description": "Both titles describe the same or substantially the same software project idea.",
+                "false_description": "The project ideas have materially different purposes or core functionality.",
+            },
+        }
+        for i in range(len(existing))
     }
-    result = client.models.generate_content(
+    payload = {"proposed_title": candidate, "accepted_titles": existing}
+    result = GEMINI_CLIENT.decisions.create(
         model=GEMINI_MODEL,
-        contents=json.dumps(prompt, ensure_ascii=False),
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0),
+        input=json.dumps(payload, ensure_ascii=False),
+        questions=questions,
     )
-    data = json.loads(result.text or "{}")
-    existing_by_key = {(str(x["section"]), int(x["group_number"])): x for x in existing}
     matches = []
-    for match in data.get("matches", []):
-        try:
-            key = (str(match.get("section")), int(match.get("group_number", -1)))
-        except (TypeError, ValueError):
-            continue
-        if key in existing_by_key:
-            # Display the database's accepted title, never model-generated text.
-            matches.append(existing_by_key[key])
-    return {"duplicate": bool(data.get("duplicate")) and bool(matches), "matches": matches}
+    for i, item in enumerate(existing):
+        answer = result.answers.get(f"title_{i}")
+        if answer and answer.type == "noul" and answer.noul >= GEMINI_DUPLICATE_THRESHOLD:
+            # Use stored data for the displayed group/title, not model-generated text.
+            matches.append({**item, "similarity_probability": answer.noul})
+    return {"duplicate": bool(matches), "matches": matches}
 
 
 def get_groups(section=None):

@@ -16,7 +16,7 @@ Configure these in Render's Environment tab:
 | `BOT_TOKEN` | Token created with Telegram @BotFather |
 | `DATABASE_URL` | Neon PostgreSQL connection string, including SSL mode |
 | `GEMINI_API_KEY` | Key from Google AI Studio |
-| `GEMINI_MODEL` | Optional; defaults to `gemini-2.5-flash` |
+| `GEMINI_DUPLICATE_THRESHOLD` | Optional; default `0.75`, probability at which a title match is rejected |
 
 Keep the keys out of the repository. Section A roster data is bundled in `section_a_groups.json`. Section B remains unavailable until a roster is added to the app.
 
@@ -28,4 +28,4 @@ Keep the keys out of the repository. Section A roster data is bundled in `sectio
 4. Add the environment variables above and deploy.
 5. Check logs for startup errors, then message the bot with `/start`.
 
-The app uses Render's `RENDER_EXTERNAL_URL` to start Telegram webhook mode; local runs use polling. PostgreSQL is the source of truth. Gemini checks are serialized with title writes so concurrent submissions are checked against the latest accepted titles. If Gemini or the database is unavailable, the bot keeps the title unchanged and asks the user to retry.
+The app uses Render's `RENDER_EXTERNAL_URL` to start Telegram webhook mode; local runs use polling. PostgreSQL is the source of truth. Gemini Decision 1 compares each proposed title against accepted titles with one yes/no question per title. Matches at or above the configured probability threshold are rejected. Checks are serialized with title writes so concurrent submissions are checked against the latest accepted titles. If Gemini or the database is unavailable, the bot keeps the title unchanged and asks the user to retry.

@@ -4,7 +4,7 @@ Telegram bot for recording one unique OOP project title per Software Engineering
 
 ## Configuration
 
-Set `BOT_TOKEN`, `DATABASE_URL`, and `GEMINI_API_KEY` in the hosting service's environment variables. `GEMINI_MODEL` can select the Gemini model; the default is `gemini-2.5-flash`. Never commit credentials.
+Set `BOT_TOKEN`, `DATABASE_URL`, and `GEMINI_API_KEY` in the hosting service's environment variables. The bot uses Gemini Decision 1 through the Decisions API, with a default duplicate probability threshold of `0.75` (configurable with `GEMINI_DUPLICATE_THRESHOLD`). Never commit credentials.
 
 The bot uses Telegram long polling locally and Render's webhook URL when `RENDER_EXTERNAL_URL` is present. Deploy it as a Docker web service on Render, with Neon PostgreSQL for persistent data.
 
