@@ -24,7 +24,10 @@ GEMINI_DUPLICATE_THRESHOLD = float(os.environ.get("GEMINI_DUPLICATE_THRESHOLD", 
 GEMINI_CLIENT = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 ROSTER_PATH = Path(__file__).with_name("section_a_groups.json")
 SECTION_A = json.loads(ROSTER_PATH.read_text(encoding="utf-8"))["groups"]
-SECTIONS = {"A": SECTION_A}
+SECTION_B_PATH = Path(__file__).with_name("section_b_students.json")
+SECTION_B_IDS = set(json.loads(SECTION_B_PATH.read_text(encoding="utf-8"))["valid_student_ids"])
+SECTION_B = {str(number): [] for number in range(1, 13)}
+SECTIONS = {"A": SECTION_A, "B": SECTION_B}
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [[KeyboardButton("📚 All Groups"), KeyboardButton("📊 Status")], [KeyboardButton("📝 Send Title")]],
     resize_keyboard=True,
@@ -185,11 +188,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("section:"):
         section = data.split(":", 1)[1]
         if section not in SECTIONS:
-            await query.message.reply_text("Try later, Section B's group list is not available currently.")
+            await query.message.reply_text("That section's group list is not available currently.")
             return
         groups = await asyncio.to_thread(available_groups, section)
         if not groups:
-            await query.message.reply_text("Every group in Section A already has a title.")
+            await query.message.reply_text(f"Every group in Section {section} already has a title.")
             return
         context.user_data["section"] = section
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"Group {n}", callback_data=f"group:{n}")] for n in groups])
@@ -248,12 +251,13 @@ async def all_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = await asyncio.to_thread(get_groups)
     counts = {s: sum(1 for sec, _, title, _ in rows if sec == s and title) for s in ("A", "B")}
-    total_a = len(SECTIONS["A"])
-    progress = counts["A"] / total_a if total_a else 0
-    filled = round(20 * progress)
-    bar = "█" * filled + "░" * (20 - filled)
+    totals = {section: len(groups) for section, groups in SECTIONS.items()}
+    progress = {section: counts[section] / totals[section] if totals[section] else 0 for section in SECTIONS}
+    bars = {section: "█" * round(20 * progress[section]) + "░" * (20 - round(20 * progress[section])) for section in SECTIONS}
     await update.effective_message.reply_text(
-        f"📊 Project Title Status\n\nSection A: {counts['A']} / {total_a} groups\n[{bar}] {progress:.0%}\n\nSection B: unavailable (group list not loaded)",
+        "📊 Project Title Status\n\n"
+        f"Section A: {counts['A']} / {totals['A']} groups\n[{bars['A']}] {progress['A']:.0%}\n\n"
+        f"Section B: {counts['B']} / {totals['B']} groups\n[{bars['B']}] {progress['B']:.0%}",
         reply_markup=MAIN_KEYBOARD,
     )
 
@@ -281,9 +285,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("state")
     if state == "member_id":
         section, number = context.user_data["section"], context.user_data["group"]
-        members = SECTIONS[section][str(number)]
-        if text.upper().replace(" ", "") not in members:
-            await update.effective_message.reply_text("That ID is not listed in this group. Check it and try again.")
+        student_id = text.upper().replace(" ", "")
+        if section == "A":
+            valid_id = student_id in SECTIONS[section][str(number)]
+            error_message = "That ID is not listed in this group. Check it and try again."
+        else:
+            valid_id = student_id in SECTION_B_IDS
+            error_message = "That ID is not on the Section B student list. Check it and try again."
+        if not valid_id:
+            await update.effective_message.reply_text(error_message)
             return
         context.user_data["state"] = "title"
         await update.effective_message.reply_text("Enter your proposed OOP project title:")

@@ -18,7 +18,7 @@ Configure these in Render's Environment tab:
 | `GEMINI_API_KEY` | Key from Google AI Studio |
 | `GEMINI_DUPLICATE_THRESHOLD` | Optional; default `0.75`, probability at which a title match is rejected |
 
-Keep the keys out of the repository. Section A roster data is bundled in `section_a_groups.json`. Section B remains unavailable until a roster is added to the app.
+Keep the keys out of the repository. Section A's groups are bundled in `section_a_groups.json`. Section B has 12 groups and its list of valid student IDs is bundled in `section_b_students.json`; because its group assignments are unknown, any valid Section B ID is accepted for any of its groups.
 
 ## Render setup
 
