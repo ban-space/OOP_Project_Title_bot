@@ -67,6 +67,16 @@ def normalize_title(title: str) -> str:
     return re.sub(r"\s+", " ", title).strip()
 
 
+def normalize_student_id(value: str) -> str:
+    """Accept BDU IDs in any letter case or the seven-digit number alone."""
+    value = re.sub(r"\s+", "", value).upper()
+    if re.fullmatch(r"\d{7}", value):
+        return f"BDU{value}"
+    if re.fullmatch(r"BDU\d{7}", value):
+        return value
+    return value
+
+
 def title_key(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
@@ -285,7 +295,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("state")
     if state == "member_id":
         section, number = context.user_data["section"], context.user_data["group"]
-        student_id = text.upper().replace(" ", "")
+        student_id = normalize_student_id(text)
         if section == "A":
             valid_id = student_id in SECTIONS[section][str(number)]
             error_message = "That ID is not listed in this group. Check it and try again."
